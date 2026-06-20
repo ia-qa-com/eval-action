@@ -1,0 +1,144 @@
+name: 'IA-QA Eval'
+description: 'Run .ia-eval.yaml evaluation contracts against your LLM and gate CI/CD on the result.'
+author: 'IA-QA (ia-qa.com)'
+
+branding:
+  icon: 'check-circle'
+  color: 'orange'
+
+inputs:
+  contract:
+    description: 'Path to the .ia-eval.yaml file (relative to repo root)'
+    required: true
+  api_key_openai:
+    description: 'OpenAI API key'
+    required: false
+    default: ''
+  api_key_anthropic:
+    description: 'Anthropic API key'
+    required: false
+    default: ''
+  api_key_groq:
+    description: 'Groq API key'
+    required: false
+    default: ''
+  api_key_google:
+    description: 'Google AI API key'
+    required: false
+    default: ''
+  api_url:
+    description: 'IA-QA API endpoint (override for self-hosted)'
+    required: false
+    default: 'https://ia-qa.com/api/eval/run'
+  fail_on_fail:
+    description: 'Fail the workflow step if verdict is FAIL or PARTIAL'
+    required: false
+    default: 'true'
+  min_score:
+    description: 'Override min_score from the contract (0-100)'
+    required: false
+    default: ''
+
+outputs:
+  verdict:
+    description: 'PASS | FAIL | PARTIAL'
+    value: ${{ steps.run-eval.outputs.verdict }}
+  score:
+    description: 'Average score across scenarios (0-100)'
+    value: ${{ steps.run-eval.outputs.score }}
+  passed:
+    description: 'Number of passing scenarios'
+    value: ${{ steps.run-eval.outputs.passed }}
+  failed:
+    description: 'Number of failing scenarios'
+    value: ${{ steps.run-eval.outputs.failed }}
+  total:
+    description: 'Total number of scenarios'
+    value: ${{ steps.run-eval.outputs.total }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run IA-QA eval contract
+      id: run-eval
+      shell: bash
+      env:
+        CONTRACT_PATH: ${{ inputs.contract }}
+        API_URL: ${{ inputs.api_url }}
+        OPENAI_KEY: ${{ inputs.api_key_openai }}
+        ANTHROPIC_KEY: ${{ inputs.api_key_anthropic }}
+        GROQ_KEY: ${{ inputs.api_key_groq }}
+        GOOGLE_KEY: ${{ inputs.api_key_google }}
+        FAIL_ON_FAIL: ${{ inputs.fail_on_fail }}
+        MIN_SCORE_OVERRIDE: ${{ inputs.min_score }}
+      run: |
+        if [ ! -f "$CONTRACT_PATH" ]; then
+          echo "::error::Contract file not found: $CONTRACT_PATH"
+          exit 1
+        fi
+
+        YAML_CONTENT=$(cat "$CONTRACT_PATH")
+
+        BODY=$(jq -n \
+          --arg yaml "$YAML_CONTENT" \
+          --arg openai "$OPENAI_KEY" \
+          --arg anthropic "$ANTHROPIC_KEY" \
+          --arg groq "$GROQ_KEY" \
+          --arg google "$GOOGLE_KEY" \
+          '{
+            inline_contract_yaml: $yaml,
+            api_keys: {
+              openai:    (if $openai    != "" then $openai    else null end),
+              anthropic: (if $anthropic != "" then $anthropic else null end),
+              groq:      (if $groq      != "" then $groq      else null end),
+              google:    (if $google    != "" then $google    else null end)
+            }
+          }')
+
+        echo "Running eval: $CONTRACT_PATH"
+        RESPONSE=$(curl -sf -X POST "$API_URL" \
+          -H "Content-Type: application/json" \
+          -H "User-Agent: ia-qa-com/eval-action" \
+          -d "$BODY") || { echo "::error::IA-QA API call failed"; exit 1; }
+
+        VERDICT=$(echo "$RESPONSE" | jq -r '.summary.verdict // "UNKNOWN"')
+        SCORE=$(echo "$RESPONSE"   | jq -r '.summary.avg_score // 0')
+        PASSED=$(echo "$RESPONSE"  | jq -r '.summary.passed // 0')
+        FAILED=$(echo "$RESPONSE"  | jq -r '.summary.failed // 0')
+        TOTAL=$(echo "$RESPONSE"   | jq -r '.summary.total // 0')
+
+        echo "verdict=$VERDICT"  >> "$GITHUB_OUTPUT"
+        echo "score=$SCORE"      >> "$GITHUB_OUTPUT"
+        echo "passed=$PASSED"    >> "$GITHUB_OUTPUT"
+        echo "failed=$FAILED"    >> "$GITHUB_OUTPUT"
+        echo "total=$TOTAL"      >> "$GITHUB_OUTPUT"
+
+        {
+          echo "## IA-QA Eval — $CONTRACT_PATH"
+          echo ""
+          echo "| | |"
+          echo "|---|---|"
+          echo "| **Verdict** | $VERDICT |"
+          echo "| **Score** | $SCORE / 100 |"
+          echo "| **Scenarios** | $PASSED passed · $FAILED failed · $TOTAL total |"
+          echo ""
+          if [ "$VERDICT" = "PASS" ]; then
+            echo "> All scenarios passed."
+          else
+            echo "> Some scenarios failed. See details below."
+            echo ""
+            echo "<details><summary>Full results</summary>"
+            echo ""
+            echo '```json'
+            echo "$RESPONSE" | jq '.scenario_results[] | select(.passed == false) | {id, total_score, passed, error}'
+            echo '```'
+            echo "</details>"
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        echo "$RESPONSE" | jq '.scenario_results[] | select(.passed == false) | "::warning::FAIL [\(.id)] score=\(.total_score // "n/a")"' -r
+
+        if [ "$FAIL_ON_FAIL" = "true" ] && [ "$VERDICT" != "PASS" ]; then
+          echo "::error::Eval verdict: $VERDICT (score $SCORE/100). $FAILED scenario(s) failed."
+          exit 1
+        fi
