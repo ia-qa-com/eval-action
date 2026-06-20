@@ -29,7 +29,7 @@ inputs:
   api_url:
     description: 'IA-QA API endpoint (override for self-hosted)'
     required: false
-    default: 'https://ia-qa.com/api/eval/run'
+    default: 'https://www.ia-qa.com/api/eval/run'
   fail_on_fail:
     description: 'Fail the workflow step if verdict is FAIL or PARTIAL'
     required: false
@@ -96,7 +96,7 @@ runs:
           }')
 
         echo "Running eval: $CONTRACT_PATH"
-        RESPONSE=$(curl -sf -X POST "$API_URL" \
+        RESPONSE=$(curl -sf -L --post301 --post302 -X POST "$API_URL" \
           -H "Content-Type: application/json" \
           -H "User-Agent: ia-qa-com/eval-action" \
           -d "$BODY") || { echo "::error::IA-QA API call failed"; exit 1; }

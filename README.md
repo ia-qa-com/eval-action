@@ -13,7 +13,7 @@
     api_key_openai: ${{ secrets.OPENAI_API_KEY }}
 ```
 
-The action posts the contract to `https://ia-qa.com/api/eval/run`, runs your scenarios against real model APIs, and fails the step if the verdict is not `PASS`.
+The action posts the contract to `https://www.ia-qa.com/api/eval/run`, runs your scenarios against real model APIs, and fails the step if the verdict is not `PASS`.
 
 ---
 
@@ -27,7 +27,7 @@ The action posts the contract to `https://ia-qa.com/api/eval/run`, runs your sce
 | `api_key_groq` | | `''` | Groq API key (free tier available) |
 | `api_key_google` | | `''` | Google AI API key |
 | `fail_on_fail` | | `true` | Fail the step if verdict is FAIL or PARTIAL |
-| `api_url` | | `https://ia-qa.com/api/eval/run` | Override for self-hosted backends |
+| `api_url` | | `https://www.ia-qa.com/api/eval/run` | Override for self-hosted backends |
 
 ## Outputs
 
