@@ -1,0 +1,13 @@
+# yaml-language-server: $schema=https://www.ia-qa.com/api/eval/json-schema
+metadata:
+  name: Self-test, must pass
+  version: "1.0"
+  model: openai/gpt-oss-20b
+  provider: groq
+  temperature: 0
+
+scenarios:
+  - id: says-the-word
+    input: Reply with exactly the word READY and nothing else.
+    expectations:
+      contains: ["READY"]

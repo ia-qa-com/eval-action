@@ -26,16 +26,32 @@ inputs:
     description: 'Google AI API key'
     required: false
     default: ''
+  api_key_deepseek:
+    description: 'DeepSeek API key'
+    required: false
+    default: ''
+  api_key_xai:
+    description: 'xAI API key'
+    required: false
+    default: ''
+  api_key_mistral:
+    description: 'Mistral API key'
+    required: false
+    default: ''
+  api_key_hf:
+    description: 'Hugging Face token'
+    required: false
+    default: ''
   api_url:
-    description: 'IA-QA API endpoint (override for self-hosted)'
+    description: 'IA-QA API endpoint (override for self-hosted). Must be https, or http on localhost.'
     required: false
     default: 'https://www.ia-qa.com/api/eval/run'
   fail_on_fail:
-    description: 'Fail the workflow step if verdict is FAIL or PARTIAL'
+    description: 'Fail the workflow step if the verdict is not PASS'
     required: false
     default: 'true'
   min_score:
-    description: 'Override min_score from the contract (0-100)'
+    description: 'Override min_score for every scenario of the contract (0-100)'
     required: false
     default: ''
 
@@ -44,7 +60,7 @@ outputs:
     description: 'PASS | FAIL | PARTIAL'
     value: ${{ steps.run-eval.outputs.verdict }}
   score:
-    description: 'Average score across scenarios (0-100)'
+    description: 'Average score across scored scenarios (0-100), n/a when none was scored'
     value: ${{ steps.run-eval.outputs.score }}
   passed:
     description: 'Number of passing scenarios'
@@ -52,8 +68,11 @@ outputs:
   failed:
     description: 'Number of failing scenarios'
     value: ${{ steps.run-eval.outputs.failed }}
+  errors:
+    description: 'Number of scenarios with no answer or a check that could not decide'
+    value: ${{ steps.run-eval.outputs.errors }}
   total:
-    description: 'Total number of scenarios'
+    description: 'Total number of scenarios run'
     value: ${{ steps.run-eval.outputs.total }}
 
 runs:
@@ -69,49 +88,97 @@ runs:
         ANTHROPIC_KEY: ${{ inputs.api_key_anthropic }}
         GROQ_KEY: ${{ inputs.api_key_groq }}
         GOOGLE_KEY: ${{ inputs.api_key_google }}
+        DEEPSEEK_KEY: ${{ inputs.api_key_deepseek }}
+        XAI_KEY: ${{ inputs.api_key_xai }}
+        MISTRAL_KEY: ${{ inputs.api_key_mistral }}
+        HF_KEY: ${{ inputs.api_key_hf }}
         FAIL_ON_FAIL: ${{ inputs.fail_on_fail }}
         MIN_SCORE_OVERRIDE: ${{ inputs.min_score }}
       run: |
+        if ! command -v jq >/dev/null; then
+          echo "::error::jq is required on this runner"
+          exit 1
+        fi
+
         if [ ! -f "$CONTRACT_PATH" ]; then
           echo "::error::Contract file not found: $CONTRACT_PATH"
           exit 1
         fi
 
-        YAML_CONTENT=$(cat "$CONTRACT_PATH")
+        case "$API_URL" in
+          https://*|http://localhost[:/]*|http://127.0.0.1[:/]*) ;;
+          *)
+            echo "::error::api_url must be https (or http on localhost): the request carries your API keys"
+            exit 1
+            ;;
+        esac
 
-        BODY=$(jq -n \
-          --arg yaml "$YAML_CONTENT" \
-          --arg openai "$OPENAI_KEY" \
-          --arg anthropic "$ANTHROPIC_KEY" \
-          --arg groq "$GROQ_KEY" \
-          --arg google "$GOOGLE_KEY" \
-          '{
+        if [ -n "$MIN_SCORE_OVERRIDE" ] && ! jq -en --arg v "$MIN_SCORE_OVERRIDE" '$v | tonumber | . >= 0 and . <= 100' >/dev/null 2>&1; then
+          echo "::error::min_score must be a number between 0 and 100"
+          exit 1
+        fi
+
+        # Keys are read by jq from the environment and the body goes to curl on stdin: anything passed
+        # as an argument is readable by every process on a shared runner, in /proc/<pid>/cmdline.
+        BODY=$(jq -n --rawfile yaml "$CONTRACT_PATH" '
+          def key($v): if $v != "" then $v else null end;
+          {
             inline_contract_yaml: $yaml,
             api_keys: {
-              openai:    (if $openai    != "" then $openai    else null end),
-              anthropic: (if $anthropic != "" then $anthropic else null end),
-              groq:      (if $groq      != "" then $groq      else null end),
-              google:    (if $google    != "" then $google    else null end)
-            }
+              openai:    key(env.OPENAI_KEY),
+              anthropic: key(env.ANTHROPIC_KEY),
+              groq:      key(env.GROQ_KEY),
+              google:    key(env.GOOGLE_KEY),
+              deepseek:  key(env.DEEPSEEK_KEY),
+              xai:       key(env.XAI_KEY),
+              mistral:   key(env.MISTRAL_KEY),
+              hf:        key(env.HF_KEY)
+            },
+            overrides: (if env.MIN_SCORE_OVERRIDE != "" then { min_score: (env.MIN_SCORE_OVERRIDE | tonumber) } else {} end)
           }')
 
         echo "Running eval: $CONTRACT_PATH"
-        RESPONSE=$(curl -sf -L --post301 --post302 -X POST "$API_URL" \
+        HTTP_OUT=$(printf '%s' "$BODY" | curl -s -w '\n%{http_code}' --max-time 900 -L --post301 --post302 --proto-redir =https -X POST "$API_URL" \
           -H "Content-Type: application/json" \
           -H "User-Agent: ia-qa-com/eval-action" \
-          -d "$BODY") || { echo "::error::IA-QA API call failed"; exit 1; }
+          --data-binary @-) || { echo "::error::curl failed — network error or timeout reaching $API_URL"; exit 1; }
+
+        HTTP_CODE=$(echo "$HTTP_OUT" | tail -1)
+        RESPONSE=$(echo "$HTTP_OUT" | sed '$d')
+
+        if [ -z "$HTTP_CODE" ] || [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+          ERR_MSG=$(echo "$RESPONSE" | jq -r '.error // empty' 2>/dev/null || true)
+          if [ -n "$ERR_MSG" ]; then
+            echo "::error::IA-QA API returned HTTP $HTTP_CODE: $ERR_MSG"
+          else
+            echo "::error::IA-QA API returned HTTP $HTTP_CODE (no parseable error body)"
+          fi
+          exit 1
+        fi
+
+        # A long run keeps the connection open with a 200 sent early, so a late failure arrives here.
+        if ! echo "$RESPONSE" | jq -e '.summary' >/dev/null 2>&1; then
+          ERR_MSG=$(echo "$RESPONSE" | jq -r '.error // empty' 2>/dev/null || true)
+          echo "::error::IA-QA API returned no result: ${ERR_MSG:-unreadable response}"
+          exit 1
+        fi
 
         VERDICT=$(echo "$RESPONSE" | jq -r '.summary.verdict // "UNKNOWN"')
-        SCORE=$(echo "$RESPONSE"   | jq -r '.summary.avg_score // 0')
-        PASSED=$(echo "$RESPONSE"  | jq -r '.summary.passed // 0')
-        FAILED=$(echo "$RESPONSE"  | jq -r '.summary.failed // 0')
-        TOTAL=$(echo "$RESPONSE"   | jq -r '.summary.total // 0')
+        case "$VERDICT" in PASS|FAIL|PARTIAL) ;; *) VERDICT=UNKNOWN ;; esac
+        SCORE=$(echo "$RESPONSE"  | jq -r '.summary.avg_score | if type == "number" then . else "n/a" end')
+        PASSED=$(echo "$RESPONSE" | jq -r '.summary.passed | numbers')
+        FAILED=$(echo "$RESPONSE" | jq -r '.summary.failed | numbers')
+        ERRORS=$(echo "$RESPONSE" | jq -r '.summary.errors | numbers')
+        TOTAL=$(echo "$RESPONSE"  | jq -r '.summary.total | numbers')
 
-        echo "verdict=$VERDICT"  >> "$GITHUB_OUTPUT"
-        echo "score=$SCORE"      >> "$GITHUB_OUTPUT"
-        echo "passed=$PASSED"    >> "$GITHUB_OUTPUT"
-        echo "failed=$FAILED"    >> "$GITHUB_OUTPUT"
-        echo "total=$TOTAL"      >> "$GITHUB_OUTPUT"
+        {
+          echo "verdict=$VERDICT"
+          echo "score=$SCORE"
+          echo "passed=$PASSED"
+          echo "failed=$FAILED"
+          echo "errors=$ERRORS"
+          echo "total=$TOTAL"
+        } >> "$GITHUB_OUTPUT"
 
         {
           echo "## IA-QA Eval — $CONTRACT_PATH"
@@ -120,25 +187,32 @@ runs:
           echo "|---|---|"
           echo "| **Verdict** | $VERDICT |"
           echo "| **Score** | $SCORE / 100 |"
-          echo "| **Scenarios** | $PASSED passed · $FAILED failed · $TOTAL total |"
+          echo "| **Scenarios** | $PASSED passed · $FAILED failed · $ERRORS errors · $TOTAL total |"
           echo ""
           if [ "$VERDICT" = "PASS" ]; then
             echo "> All scenarios passed."
           else
-            echo "> Some scenarios failed. See details below."
+            echo "> Some scenarios did not pass. See details below."
             echo ""
             echo "<details><summary>Full results</summary>"
             echo ""
             echo '```json'
-            echo "$RESPONSE" | jq '.scenario_results[] | select(.passed == false) | {id, total_score, passed, error}'
+            echo "$RESPONSE" | jq '.scenario_results[] | select(.passed != true) | {scenario_id, passed, total_score, min_score, failed_assertions, not_evaluated, error}'
             echo '```'
             echo "</details>"
           fi
         } >> "$GITHUB_STEP_SUMMARY"
 
-        echo "$RESPONSE" | jq '.scenario_results[] | select(.passed == false) | "::warning::FAIL [\(.id)] score=\(.total_score // "n/a")"' -r
+        # Model answers and provider messages stay out of the log: only ids and field names go there.
+        echo "$RESPONSE" | jq -r '
+          .scenario_results[] | select(.passed != true) |
+          (if .passed == null then "NOT EVALUATED" else "FAIL" end) as $state |
+          "::warning::\($state) [\(.scenario_id)] score=\(.total_score // "n/a")/\(.min_score)" +
+          (if (.failed_assertions // []) != [] then " failed: \(.failed_assertions | join(", "))" else "" end) +
+          (if (.not_evaluated // []) != [] then " not evaluated: \(.not_evaluated | join(", "))" else "" end) +
+          (if .error then " (no answer from the model, see the step summary)" else "" end)'
 
         if [ "$FAIL_ON_FAIL" = "true" ] && [ "$VERDICT" != "PASS" ]; then
-          echo "::error::Eval verdict: $VERDICT (score $SCORE/100). $FAILED scenario(s) failed."
+          echo "::error::Eval verdict: $VERDICT. $FAILED failed, $ERRORS not evaluated, out of $TOTAL."
           exit 1
         fi

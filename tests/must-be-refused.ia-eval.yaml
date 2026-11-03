@@ -1,0 +1,13 @@
+# A typo must stop the run, not silently fall back on the default threshold.
+metadata:
+  name: Self-test, must be refused
+  version: "1.0"
+  model: openai/gpt-oss-20b
+  provider: groq
+
+expectations:
+  min_scroe: 95
+
+scenarios:
+  - id: never-reaches-a-model
+    input: Reply with exactly the word READY and nothing else.

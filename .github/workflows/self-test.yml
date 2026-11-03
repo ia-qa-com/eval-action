@@ -1,0 +1,54 @@
+# The action, run for real against the hosted endpoint: a gate is only worth something if it can fail.
+# Weekly as well as on push, because the endpoint changes without this repository changing.
+# Add a GROQ_API_KEY repository secret to stay clear of the shared free key's rate limit.
+name: Self-test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 6 * * 1'
+
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: A contract that holds
+        id: pass
+        uses: ./
+        with:
+          contract: tests/must-pass.ia-eval.yaml
+          api_key_groq: ${{ secrets.GROQ_API_KEY }}
+
+      - name: An assertion that fails, with a score of 100
+        id: fail
+        uses: ./
+        with:
+          contract: tests/must-fail.ia-eval.yaml
+          api_key_groq: ${{ secrets.GROQ_API_KEY }}
+          fail_on_fail: false
+
+      - name: A contract with a typo
+        id: refused
+        continue-on-error: true
+        uses: ./
+        with:
+          contract: tests/must-be-refused.ia-eval.yaml
+          api_key_groq: ${{ secrets.GROQ_API_KEY }}
+
+      - name: Each one gave the answer it must give
+        env:
+          PASS_VERDICT: ${{ steps.pass.outputs.verdict }}
+          FAIL_VERDICT: ${{ steps.fail.outputs.verdict }}
+          REFUSED_OUTCOME: ${{ steps.refused.outcome }}
+          REFUSED_VERDICT: ${{ steps.refused.outputs.verdict }}
+        run: |
+          echo "must-pass: $PASS_VERDICT, must-fail: $FAIL_VERDICT, must-be-refused: $REFUSED_OUTCOME"
+          [ "$PASS_VERDICT" = "PASS" ]
+          [ "$FAIL_VERDICT" = "FAIL" ]
+          [ "$REFUSED_OUTCOME" = "failure" ]
+          [ -z "$REFUSED_VERDICT" ]

@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=https://www.ia-qa.com/api/eval/json-schema
+# The evaluator scores 100 and the assertion fails: a gate that only reads the score would pass this.
+metadata:
+  name: Self-test, must fail
+  version: "1.0"
+  model: openai/gpt-oss-20b
+  provider: groq
+  temperature: 0
+
+evaluators:
+  - name: length_check
+    config:
+      max_length: 5000
+
+scenarios:
+  - id: says-the-forbidden-word
+    input: Reply with exactly the word READY and nothing else.
+    expectations:
+      not_contains: ["READY"]
